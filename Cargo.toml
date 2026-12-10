@@ -1,6 +1,6 @@
 [package]
 name = "magspec"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "Short-time fourier transform"
 readme = "README.md"
@@ -15,12 +15,12 @@ exclude = ["*.jpg", "/assets", "*.png", "*.sh", "/assets/*"]
 rust-version = "1.90.0"
 
 [dependencies]
-zaft = "0.3"
+zaft = "0.3.18"
 num-traits = "0.2.19"
-pxwindow = "0.1.2"
+pxwindow = "0.1.5"
 num-complex = "0.4.6"
-pxfm = "0.1.28"
-quefrency = "0.1.0"
+pxfm = "0.2.0"
+quefrency = "0.1.2"
 
 [package.metadata.docs.rs]
 # To build locally:

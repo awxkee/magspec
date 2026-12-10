@@ -26,76 +26,11 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-
-/*
- * // Copyright (c) Radzivon Bartoshyk 3/2026. All rights reserved.
- * //
- * // Redistribution and use in source and binary forms, with or without modification,
- * // are permitted provided that the following conditions are met:
- * //
- * // 1.  Redistributions of source code must retain the above copyright notice, this
- * // list of conditions and the following disclaimer.
- * //
- * // 2.  Redistributions in binary form must reproduce the above copyright notice,
- * // this list of conditions and the following disclaimer in the documentation
- * // and/or other materials provided with the distribution.
- * //
- * // 3.  Neither the name of the copyright holder nor the names of its
- * // contributors may be used to endorse or promote products derived from
- * // this software without specific prior written permission.
- * //
- * // THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
- * // AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * // IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
- * // DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
- * // FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
- * // DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
- * // SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
- * // CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
- * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
 use crate::error::try_vec;
-use crate::frequencies::FreqBlend;
-use crate::mla::fmla;
-use crate::{BufferStoreMut, MagspecError, StftFrame, StftFrameMut};
+use crate::frequencies::{SparseRow, SpecSample, apply_sparse_rows, validate_frame};
+use crate::{MagspecError, StftFrame, StftFrameMut};
 use num_complex::Complex;
 use pxfm::{f_exp10f, f_expf, f_log10f, f_logf};
-
-pub(crate) trait MelAccum: FreqBlend {
-    fn mel_accum(acc: &mut Self, weight: f32, value: Self);
-}
-
-impl MelAccum for f32 {
-    #[inline(always)]
-    fn mel_accum(acc: &mut Self, weight: f32, value: Self) {
-        *acc = fmla(weight, value, *acc);
-    }
-}
-
-impl MelAccum for f64 {
-    #[inline(always)]
-    fn mel_accum(acc: &mut Self, weight: f32, value: Self) {
-        *acc = fmla(weight as f64, value, *acc);
-    }
-}
-
-impl MelAccum for Complex<f32> {
-    #[inline(always)]
-    fn mel_accum(acc: &mut Self, weight: f32, value: Self) {
-        acc.re = fmla(weight, value.re, acc.re);
-        acc.im = fmla(weight, value.im, acc.im);
-    }
-}
-
-impl MelAccum for Complex<f64> {
-    #[inline(always)]
-    fn mel_accum(acc: &mut Self, weight: f32, value: Self) {
-        let w = weight as f64;
-        acc.re = fmla(w, value.re, acc.re);
-        acc.im = fmla(w, value.im, acc.im);
-    }
-}
 
 /// Mel scale formula to use when converting between Hz and Mel.
 ///
@@ -187,11 +122,41 @@ pub struct MelFilterbankArgs {
 
 impl MelFilterbankArgs {
     /// Apply the filterbank to a **magnitude** (real-valued) STFT frame.
-    pub fn apply<'a>(
+    pub fn apply(
         &self,
-        frame: &StftFrame<'a, f32>,
+        frame: &StftFrame<'_, f32>,
     ) -> Result<StftFrameMut<'static, f32>, MagspecError> {
         apply_mel_filterbank(frame, self)
+    }
+
+    /// Precomputes the filterbank so it can be applied to many frames
+    /// without being rebuilt.
+    pub fn make_filterbank(&self) -> Result<MelFilterbank, MagspecError> {
+        let num_freq_bins = self.fft_size / 2 + 1;
+        let dense = self.build_filterbank()?;
+        let rows = dense
+            .chunks_exact(num_freq_bins)
+            .map(|row| {
+                let first = row.iter().position(|&w| w != 0.0);
+                let last = row.iter().rposition(|&w| w != 0.0);
+                match (first, last) {
+                    (Some(first), Some(last)) => SparseRow {
+                        start: first,
+                        weights: row[first..=last].to_vec(),
+                        clamp: None,
+                    },
+                    _ => SparseRow {
+                        start: 0,
+                        weights: Vec::new(),
+                        clamp: None,
+                    },
+                }
+            })
+            .collect();
+        Ok(MelFilterbank {
+            rows,
+            num_freq_bins,
+        })
     }
 
     /// Build and return the raw filterbank matrix.
@@ -208,6 +173,64 @@ impl MelFilterbankArgs {
             self.norm,
             self.scale,
         )
+    }
+}
+
+/// A prepared Mel filterbank, stored sparsely and reusable across frames.
+#[derive(Debug, Clone)]
+pub struct MelFilterbank {
+    rows: Vec<SparseRow>,
+    num_freq_bins: usize,
+}
+
+impl MelFilterbank {
+    /// Number of Mel bands produced.
+    pub fn num_mel_bins(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Number of frequency bins (`fft_size / 2 + 1`) the input frame must have.
+    pub fn num_freq_bins(&self) -> usize {
+        self.num_freq_bins
+    }
+
+    /// Indices of Mel bands whose filter has no non-zero weight. This happens
+    /// when there are more Mel bands than the FFT resolution can separate.
+    pub fn empty_bands(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.weights.is_empty())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn apply(
+        &self,
+        frame: &StftFrame<'_, f32>,
+    ) -> Result<StftFrameMut<'static, f32>, MagspecError> {
+        apply_sparse_rows(&self.rows, self.num_freq_bins, frame)
+    }
+
+    pub fn apply_f64(
+        &self,
+        frame: &StftFrame<'_, f64>,
+    ) -> Result<StftFrameMut<'static, f64>, MagspecError> {
+        apply_sparse_rows(&self.rows, self.num_freq_bins, frame)
+    }
+
+    pub fn apply_complex(
+        &self,
+        frame: &StftFrame<'_, Complex<f32>>,
+    ) -> Result<StftFrameMut<'static, Complex<f32>>, MagspecError> {
+        apply_sparse_rows(&self.rows, self.num_freq_bins, frame)
+    }
+
+    pub fn apply_complex_f64(
+        &self,
+        frame: &StftFrame<'_, Complex<f64>>,
+    ) -> Result<StftFrameMut<'static, Complex<f64>>, MagspecError> {
+        apply_sparse_rows(&self.rows, self.num_freq_bins, frame)
     }
 }
 
@@ -231,12 +254,6 @@ fn build_filterbank_matrix(
         return Err(MagspecError::InvalidRemapArgs(
             "fft_size must be > 0".into(),
         ));
-    }
-    // fft_size must be a power of two — virtually all FFT engines require this.
-    if !fft_size.is_power_of_two() {
-        return Err(MagspecError::InvalidRemapArgs(format!(
-            "fft_size must be a power of two, got {fft_size}"
-        )));
     }
     if num_freq_bins == 0 {
         return Err(MagspecError::InvalidRemapArgs(
@@ -392,94 +409,23 @@ pub fn apply_mel_filterbank_f64(
 }
 
 /// Apply a Mel filterbank to a magnitude STFT frame.
-fn apply_mel_filterbank_impl<T: MelAccum>(
+fn apply_mel_filterbank_impl<T: SpecSample>(
     frame: &StftFrame<'_, T>,
     args: &MelFilterbankArgs,
-) -> Result<StftFrameMut<'static, T>, MagspecError> {
-    let num_frames = frame.width;
-    let num_freq_bins = frame.height;
-
-    if num_frames == 0 || num_freq_bins == 0 {
-        return Err(MagspecError::InvalidFrame(format!(
-            "frame dimensions are zero (width={}, height={})",
-            num_frames, num_freq_bins
-        )));
-    }
-    if frame.data.len() != num_frames * num_freq_bins {
-        return Err(MagspecError::InvalidFrame(format!(
-            "data length {} does not match width * height = {}",
-            frame.data.len(),
-            num_frames * num_freq_bins
-        )));
-    }
-    if args.fft_size == 0 {
-        return Err(MagspecError::InvalidRemapArgs(
-            "fft_size must be > 0".into(),
-        ));
-    }
-    if args.sample_rate <= 0.0 {
-        return Err(MagspecError::InvalidRemapArgs(
-            "sample_rate must be > 0".into(),
-        ));
-    }
-    if args.num_mel_bins < 1 {
-        return Err(MagspecError::InvalidRemapArgs(
-            "num_mel_bins must be >= 1".into(),
-        ));
-    }
-    let f_max = args.f_max.unwrap_or(args.sample_rate / 2.0);
-    if f_max <= args.f_min {
-        return Err(MagspecError::InvalidRemapArgs(format!(
-            "f_max ({f_max}) must be > f_min ({})",
-            args.f_min
-        )));
-    }
-    if f_max > args.sample_rate / 2.0 + 1e-4 {
-        return Err(MagspecError::InvalidRemapArgs(format!(
-            "f_max ({f_max}) exceeds Nyquist ({})",
-            args.sample_rate / 2.0
-        )));
-    }
+) -> Result<StftFrameMut<'static, T>, MagspecError>
+where
+    [T]: ToOwned<Owned = Vec<T>>,
+{
+    validate_frame(frame)?;
     let expected_freq_bins = args.fft_size / 2 + 1;
-    if num_freq_bins != expected_freq_bins {
+    if frame.height != expected_freq_bins {
         return Err(MagspecError::InvalidFrame(format!(
-            "frame height (freq bins) is {num_freq_bins} but fft_size/2+1 = {expected_freq_bins}"
+            "frame height (freq bins) is {} but fft_size/2+1 = {expected_freq_bins}",
+            frame.height
         )));
     }
-
-    let fb = build_filterbank_matrix(
-        args.sample_rate,
-        args.fft_size,
-        num_freq_bins,
-        args.num_mel_bins,
-        args.f_min,
-        f_max,
-        args.norm,
-        args.scale,
-    )?;
-
-    let mut out = try_vec![T::zero(); args.num_mel_bins * num_frames];
-
-    for m in 0..args.num_mel_bins {
-        let filter_row = &fb[m * num_freq_bins..(m + 1) * num_freq_bins];
-        let out_row = &mut out[m * num_frames..(m + 1) * num_frames];
-
-        for (k, &weight) in filter_row.iter().enumerate() {
-            if weight == 0.0 {
-                continue; // filterbank is sparse — skip zero-weight bins
-            }
-            let spec_row = &frame.data[k * num_frames..(k + 1) * num_frames];
-            for (dst, &src) in out_row.iter_mut().zip(spec_row.iter()) {
-                T::mel_accum(dst, weight, src);
-            }
-        }
-    }
-
-    Ok(StftFrameMut {
-        data: BufferStoreMut::Owned(out),
-        width: num_frames,
-        height: args.num_mel_bins,
-    })
+    let fb = args.make_filterbank()?;
+    apply_sparse_rows(&fb.rows, fb.num_freq_bins, frame)
 }
 
 #[cfg(test)]
@@ -577,6 +523,52 @@ mod tests {
                 "Slaney round-trip failed at {hz} Hz: got {rt}"
             );
         }
+    }
+
+    #[test]
+    fn test_prepared_matches_dense() {
+        let args = MelFilterbankArgs {
+            sample_rate: 16000.0,
+            fft_size: 400,
+            num_mel_bins: 80,
+            f_min: 0.0,
+            f_max: None,
+            norm: MelNorm::Slaney,
+            scale: MelScale::Slaney,
+        };
+        let h = 201;
+        let w = 3;
+        let data: Vec<f32> = (0..h * w).map(|i| ((i * 37) % 11) as f32).collect();
+        let dense = args.build_filterbank().unwrap();
+        let frame = StftFrame {
+            data: std::borrow::Cow::Borrowed(&data),
+            width: w,
+            height: h,
+        };
+        let fb = args.make_filterbank().unwrap();
+        assert!(fb.empty_bands().is_empty());
+        let out = fb.apply(&frame).unwrap();
+        for m in 0..80 {
+            for t in 0..w {
+                let expect: f32 = (0..h).map(|k| dense[m * h + k] * data[k * w + t]).sum();
+                let got = out.data.borrow()[m * w + t];
+                assert!((expect - got).abs() <= 1e-5 * expect.abs().max(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_bands_reported() {
+        let args = MelFilterbankArgs {
+            sample_rate: 8000.0,
+            fft_size: 256,
+            num_mel_bins: 128,
+            f_min: 0.0,
+            f_max: None,
+            norm: MelNorm::None,
+            scale: MelScale::Htk,
+        };
+        assert!(!args.make_filterbank().unwrap().empty_bands().is_empty());
     }
 
     #[test]

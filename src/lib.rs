@@ -34,7 +34,7 @@ use quefrency::Cepstrum;
 use std::fmt::Debug;
 use std::ops::{AddAssign, Div, Mul, MulAssign};
 use std::sync::Arc;
-use zaft::{FftExecutor, R2CFftExecutor, Zaft};
+use zaft::{C2RFftExecutor, R2CFftExecutor, Zaft};
 
 mod cepstrogram;
 mod error;
@@ -50,12 +50,12 @@ use crate::stft::StftExecutorImplReal;
 use crate::tempogram::TempogramExecutorImpl;
 pub use error::MagspecError;
 pub use frequencies::{
-    FreqInterpMethod, FreqRemapArgs, remap_freq_log_interp, remap_freq_log_interp_complex,
-    remap_freq_log_interp_complex_f64, remap_freq_log_interp_f64,
+    FreqInterpMethod, FreqRemap, FreqRemapArgs, remap_freq_log_interp,
+    remap_freq_log_interp_complex, remap_freq_log_interp_complex_f64, remap_freq_log_interp_f64,
 };
 pub use mel::{
-    MelFilterbankArgs, MelNorm, MelScale, apply_mel_filterbank, apply_mel_filterbank_complex,
-    apply_mel_filterbank_complex_f64, apply_mel_filterbank_f64,
+    MelFilterbank, MelFilterbankArgs, MelNorm, MelScale, apply_mel_filterbank,
+    apply_mel_filterbank_complex, apply_mel_filterbank_complex_f64, apply_mel_filterbank_f64,
 };
 pub use tempogram::{TempogramExecutor, TempogramMethod, TempogramOptions};
 
@@ -157,7 +157,7 @@ impl StftSample for f64 {}
 
 pub(crate) trait FftFactory {
     fn make_r2c(len: usize) -> Result<Arc<dyn R2CFftExecutor<Self> + Send + Sync>, MagspecError>;
-    fn make_c2c(len: usize) -> Result<Arc<dyn FftExecutor<Self> + Send + Sync>, MagspecError>;
+    fn make_c2r(len: usize) -> Result<Arc<dyn C2RFftExecutor<Self> + Send + Sync>, MagspecError>;
     fn make_cepstrum(len: usize, normalize: bool) -> Result<Cepstrum<Self>, MagspecError>;
 }
 
@@ -194,8 +194,8 @@ impl FftFactory for f32 {
         Zaft::make_r2c_fft_f32(len).map_err(|x| MagspecError::FftError(x.to_string()))
     }
 
-    fn make_c2c(len: usize) -> Result<Arc<dyn FftExecutor<Self> + Send + Sync>, MagspecError> {
-        Zaft::make_forward_fft_f32(len).map_err(|x| MagspecError::FftError(x.to_string()))
+    fn make_c2r(len: usize) -> Result<Arc<dyn C2RFftExecutor<Self> + Send + Sync>, MagspecError> {
+        Zaft::make_c2r_fft_f32(len).map_err(|x| MagspecError::FftError(x.to_string()))
     }
 
     fn make_cepstrum(len: usize, normalize: bool) -> Result<Cepstrum<Self>, MagspecError> {
@@ -209,8 +209,8 @@ impl FftFactory for f64 {
         Zaft::make_r2c_fft_f64(len).map_err(|x| MagspecError::FftError(x.to_string()))
     }
 
-    fn make_c2c(len: usize) -> Result<Arc<dyn FftExecutor<Self> + Send + Sync>, MagspecError> {
-        Zaft::make_forward_fft_f64(len).map_err(|x| MagspecError::FftError(x.to_string()))
+    fn make_c2r(len: usize) -> Result<Arc<dyn C2RFftExecutor<Self> + Send + Sync>, MagspecError> {
+        Zaft::make_c2r_fft_f64(len).map_err(|x| MagspecError::FftError(x.to_string()))
     }
 
     fn make_cepstrum(len: usize, normalize: bool) -> Result<Cepstrum<Self>, MagspecError> {
