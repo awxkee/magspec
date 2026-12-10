@@ -28,15 +28,16 @@
  */
 use crate::error::try_vec;
 use crate::mla::fmla;
-use crate::stft::StftExecutorImplReal;
+use crate::stft::{StftExecutorImplReal, complex_as_real_mut};
 use crate::{
     BufferStoreMut, MagspecError, StftExecutor, StftFrameMut, StftOptions, StftSample, StftWindow,
 };
 use num_complex::Complex;
 use num_traits::{AsPrimitive, Zero};
 use std::sync::Arc;
-use zaft::FftExecutor;
+use zaft::{C2RFftExecutor, R2CFftExecutor};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TempogramOptions {
     /// STFT options for computing the onset envelope
     pub stft: StftOptions,
@@ -90,7 +91,13 @@ pub(crate) struct TempogramExecutorImpl<T> {
     tempo_hop_size: usize,
     method: TempogramMethod,
     normalize: bool,
-    fft_c2c: Option<Arc<dyn FftExecutor<T> + Send + Sync>>,
+    /// Forward real FFT: length `tempo_window_size` (Fourier) or
+    /// `2 * tempo_window_size` (autocorrelation, zero-padded so the
+    /// circular correlation equals the linear one).
+    r2c: Arc<dyn R2CFftExecutor<T> + Send + Sync>,
+    /// Inverse real FFT, autocorrelation only.
+    c2r: Option<Arc<dyn C2RFftExecutor<T> + Send + Sync>>,
+    fft_len: usize,
     fft_scratch_length: usize,
 }
 
@@ -136,12 +143,8 @@ where
     }
 
     fn scratch_size(&self) -> usize {
-        match self.method {
-            TempogramMethod::Fourier => {
-                self.fft_scratch_length + self.tempo_window_size + self.tempo_window_size / 2 + 1
-            }
-            TempogramMethod::Autocorrelation => self.tempo_window_size,
-        }
+        // FFT scratch + spectrum + real time-domain buffer of `fft_len` samples.
+        self.fft_scratch_length + self.fft_len / 2 + 1 + self.fft_len.div_ceil(2)
     }
 
     fn output_height(&self) -> usize {
@@ -173,14 +176,17 @@ where
 
         let tempo_window = T::make_window(tempo_window_size, StftWindow::Hann);
 
-        let (fft_c2c, fft_scratch_length) = match options.method {
-            TempogramMethod::Fourier => {
-                let fft = T::make_c2c(tempo_window_size)?;
-                let scratch_len = fft.scratch_length();
-                (Some(fft), scratch_len)
+        let (fft_len, c2r) = match options.method {
+            TempogramMethod::Fourier => (tempo_window_size, None),
+            TempogramMethod::Autocorrelation => {
+                let fft_len = tempo_window_size * 2;
+                (fft_len, Some(T::make_c2r(fft_len)?))
             }
-            TempogramMethod::Autocorrelation => (None, 0),
         };
+        let r2c = T::make_r2c(fft_len)?;
+        let fft_scratch_length = r2c
+            .complex_scratch_length()
+            .max(c2r.as_ref().map_or(0, |c| c.complex_scratch_length()));
 
         Ok(TempogramExecutorImpl {
             stft,
@@ -189,7 +195,9 @@ where
             tempo_hop_size,
             method: options.method,
             normalize: options.normalize,
-            fft_c2c,
+            r2c,
+            c2r,
+            fft_len,
             fft_scratch_length,
         })
     }
@@ -197,106 +205,102 @@ where
     /// Half-wave rectified spectral flux from a magnitude STFT frame.
     fn onset_envelope(&self, mag: &StftFrameMut<'_, T>) -> Result<Vec<T>, MagspecError> {
         let width = mag.width;
-        let height = mag.height;
         let data = mag.data.borrow();
         let mut env = try_vec![T::zero(); width];
-        for (t, dst) in (1..width).zip(env[1..width].iter_mut()) {
-            let mut flux = T::zero();
-            for f in 0..height {
-                let prev = data[width * f + (t - 1)];
-                let curr = data[width * f + t];
+        if width < 2 {
+            return Ok(env);
+        }
+        // Walk each frequency row contiguously and accumulate into the envelope.
+        for row in data.chunks_exact(width) {
+            for ((dst, &prev), &curr) in env[1..]
+                .iter_mut()
+                .zip(row[..width - 1].iter())
+                .zip(row[1..].iter())
+            {
                 let diff = curr - prev;
                 if diff > T::zero() {
-                    flux += diff;
+                    *dst += diff;
                 }
             }
-            *dst = flux;
         }
         Ok(env)
     }
 
-    /// Fill one tempogram column using autocorrelation.
-    /// `col` has length `tempo_window_size` (= number of lags).
-    fn fill_autocorrelation_col(&self, window_slice: &[T], col: &mut [T], scratch: &mut [T]) {
-        let w = window_slice.len();
-        let ws = scratch.len().min(w);
-
-        // Apply Hann window into scratch
-        for i in 0..ws {
-            scratch[i] = window_slice[i] * self.tempo_window[i];
+    /// Writes `window_slice * tempo_window` (minus `mean`) into `dst`, zero-padding the rest.
+    fn fill_windowed(&self, window_slice: &[T], mean: T, dst: &mut [T]) {
+        let n = window_slice.len().min(self.tempo_window_size);
+        for ((d, &x), &w) in dst[..n]
+            .iter_mut()
+            .zip(window_slice.iter())
+            .zip(self.tempo_window.iter())
+        {
+            *d = (x - mean) * w;
         }
-        scratch[ws..].fill(T::zero());
-
-        let n = self.tempo_window_size;
-        let biased_scale: T = (1.0_f64 / n as f64).as_();
-
-        let energy: T = scratch.iter().fold(T::zero(), |a, &x| a + x * x) * biased_scale;
-
-        let norm = if self.normalize {
-            if energy > T::zero() {
-                T::one() / energy
-            } else {
-                T::one()
-            }
-        } else {
-            T::one()
-        };
-
-        for (lag, out) in col.iter_mut().enumerate() {
-            if lag >= n {
-                *out = T::zero();
-                continue;
-            }
-            let acf: T = scratch[..n - lag]
-                .iter()
-                .zip(scratch[lag..].iter())
-                .fold(T::zero(), |acc, (&a, &b)| acc + a * b)
-                * biased_scale;
-            *out = acf * norm;
-        }
+        dst[n..].fill(T::zero());
     }
 
-    fn fill_fourier_col(
+    /// Computes one tempogram column into `col` (length `output_height()`).
+    fn fill_col(
         &self,
         window_slice: &[T],
         col: &mut [T],
         scratch: &mut [Complex<T>],
     ) -> Result<(), MagspecError> {
-        let w = self.tempo_window_size;
-        let (complex_input, fft_scratch) = scratch.split_at_mut(w);
+        let fft_len = self.fft_len;
+        let (fft_scratch, rest) = scratch.split_at_mut(self.fft_scratch_length);
+        let (spectrum, real_c) = rest.split_at_mut(fft_len / 2 + 1);
+        let real = &mut complex_as_real_mut(real_c)[..fft_len];
 
-        let n = window_slice.len();
-        let rcp = (1f64 / n as f64).as_();
-        let mean: T = if n > 0 {
-            window_slice.iter().fold(T::zero(), |a, &x| a + x) * rcp
-        } else {
-            T::zero()
-        };
+        match self.method {
+            TempogramMethod::Autocorrelation => {
+                // Wiener–Khinchin: acf = IFFT(|FFT(x)|²), zero-padded to 2n so
+                // it equals the linear (non-circular) autocorrelation for lags < n.
+                self.fill_windowed(window_slice, T::zero(), real);
+                self.r2c
+                    .execute_with_scratch(real, spectrum, fft_scratch)
+                    .map_err(|x| MagspecError::FftError(x.to_string()))?;
+                for c in spectrum.iter_mut() {
+                    *c = Complex::new(fmla(c.re, c.re, c.im * c.im), T::zero());
+                }
+                self.c2r
+                    .as_ref()
+                    .expect("autocorrelation requires c2r")
+                    .execute_with_scratch(spectrum, real, fft_scratch)
+                    .map_err(|x| MagspecError::FftError(x.to_string()))?;
 
-        for (i, dst) in complex_input.iter_mut().enumerate() {
-            let sample = if i < window_slice.len() {
-                (window_slice[i] - mean) * self.tempo_window[i]
-            } else {
-                T::zero()
-            };
-            *dst = Complex::new(sample, T::zero());
-        }
-
-        self.fft_c2c
-            .as_ref()
-            .expect("Fourier method requires fft_c2c")
-            .execute_with_scratch(complex_input, fft_scratch)
-            .map_err(|x| MagspecError::FftError(x.to_string()))?;
-
-        let one_sided = w / 2 + 1;
-        let norm_factor: T = if self.normalize {
-            (1.0_f64 / w as f64).as_()
-        } else {
-            T::one()
-        };
-        for (i, out) in col[..one_sided].iter_mut().enumerate() {
-            let c = complex_input[i];
-            *out = fmla(c.re, c.re, c.im * c.im).sqrt() * norm_factor;
+                let n = self.tempo_window_size;
+                // Unnormalized inverse scales by fft_len; the biased estimator divides by n.
+                let biased: T = (1.0_f64 / (fft_len as f64 * n as f64)).as_();
+                let scale = if self.normalize && real[0] > T::zero() {
+                    // Normalize by the lag-0 energy.
+                    T::one() / real[0]
+                } else {
+                    biased
+                };
+                for (out, &v) in col.iter_mut().zip(real[..n].iter()) {
+                    *out = v * scale;
+                }
+            }
+            TempogramMethod::Fourier => {
+                let n = window_slice.len();
+                let mean: T = if n > 0 {
+                    window_slice.iter().fold(T::zero(), |a, &x| a + x) * (1f64 / n as f64).as_()
+                } else {
+                    T::zero()
+                };
+                self.fill_windowed(window_slice, mean, real);
+                self.r2c
+                    .execute_with_scratch(real, spectrum, fft_scratch)
+                    .map_err(|x| MagspecError::FftError(x.to_string()))?;
+                let norm_factor: T = if self.normalize {
+                    (1.0_f64 / fft_len as f64).as_()
+                } else {
+                    T::one()
+                };
+                for (out, c) in col.iter_mut().zip(spectrum.iter()) {
+                    *out = fmla(c.re, c.re, c.im * c.im).sqrt() * norm_factor;
+                }
+            }
         }
         Ok(())
     }
@@ -311,44 +315,69 @@ where
         f64: AsPrimitive<T>,
     {
         let width = into.width;
+        let height = self.output_height();
+        let mut col = try_vec![T::zero(); height];
 
         for frame_idx in 0..width {
-            let start = frame_idx * self.tempo_hop_size;
+            let start = (frame_idx * self.tempo_hop_size).min(env.len());
             let end = (start + self.tempo_window_size).min(env.len());
-            let slice = &env[start..end];
+            self.fill_col(&env[start..end], &mut col, scratch)?;
 
             let output = into.data.borrow_mut();
-
-            match self.method {
-                TempogramMethod::Autocorrelation => {
-                    let (_, casted_scratch, _) = unsafe { scratch.align_to_mut::<T>() };
-                    let t_scratch = &mut casted_scratch[..self.tempo_window_size * 2];
-                    let (work, col) = t_scratch.split_at_mut(self.tempo_window_size);
-                    self.fill_autocorrelation_col(slice, col, work);
-                    for (row, &val) in col.iter().enumerate() {
-                        unsafe {
-                            *output.get_unchecked_mut(width * row + frame_idx) = val;
-                        }
-                    }
-                }
-                TempogramMethod::Fourier => {
-                    let one_sided = self.tempo_window_size / 2 + 1;
-                    let (scratch, rem_scratch) =
-                        scratch.split_at_mut(self.fft_scratch_length + self.tempo_window_size);
-                    let (_, q_casted_col, _) = unsafe { rem_scratch.align_to_mut::<T>() };
-                    let col = &mut q_casted_col[..one_sided];
-
-                    self.fill_fourier_col(slice, col, scratch)?;
-
-                    let output = into.data.borrow_mut();
-                    for (row, &val) in col.iter().enumerate() {
-                        unsafe {
-                            *output.get_unchecked_mut(width * row + frame_idx) = val;
-                        }
-                    }
-                }
+            for (row, &val) in col.iter().enumerate() {
+                output[width * row + frame_idx] = val;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Magspec, WindowFactory};
+
+    #[test]
+    fn fft_autocorrelation_matches_direct() {
+        let tws = 64;
+        let opts = |normalize| TempogramOptions {
+            stft: StftOptions {
+                len: 256,
+                hop_size: 64,
+                window: StftWindow::Hann,
+                normalize: false,
+                modulation: false,
+            },
+            tempo_window_size: tws,
+            tempo_hop_size: 16,
+            method: TempogramMethod::Autocorrelation,
+            normalize,
+        };
+        let env: Vec<f64> = (0..300).map(|i| ((i * 7919) % 97) as f64 / 97.0).collect();
+        let hann = f64::make_window(tws, StftWindow::Hann);
+        for normalize in [false, true] {
+            let t = Magspec::make_tempogram_f64(opts(normalize)).unwrap();
+            let out = t.execute_from_onset(&env).unwrap();
+            let width = out.width;
+            for f in 0..width {
+                let start = f * 16;
+                let x: Vec<f64> = (0..tws)
+                    .map(|i| env.get(start + i).map_or(0.0, |&v| v * hann[i]))
+                    .collect();
+                let acf = |lag: usize| -> f64 {
+                    (0..tws - lag).map(|i| x[i] * x[i + lag]).sum::<f64>() / tws as f64
+                };
+                let e = acf(0);
+                for lag in 0..tws {
+                    let expect = if normalize && e > 0.0 {
+                        acf(lag) / e
+                    } else {
+                        acf(lag)
+                    };
+                    let got = out.data.borrow()[width * lag + f];
+                    assert!((expect - got).abs() < 1e-12, "lag {lag}: {expect} vs {got}");
+                }
+            }
+        }
     }
 }

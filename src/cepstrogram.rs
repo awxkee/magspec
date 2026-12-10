@@ -27,7 +27,10 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::error::try_vec;
-use crate::stft::{fftshift_inplace, ifftshift};
+use crate::stft::{
+    block_frames, check_frame_shape, complex_as_real_mut, fill_windowed_frame, ifftshift_inplace,
+    pad_input, stft_frame_count, write_block,
+};
 use crate::{BufferStoreMut, MagspecError, StftFrameMut, StftOptions, StftSample};
 use num_complex::Complex;
 use num_traits::{AsPrimitive, Zero};
@@ -36,7 +39,8 @@ use quefrency::Cepstrum;
 /// Executor trait for computing the Short-Time Cepstrogram.
 ///
 /// The cepstrogram is the time-varying extension of the cepstrum:
-/// for each analysis frame it computes `IFFT(log(|STFT(x)|))`, producing
+/// for each analysis frame it computes `IFFT(ln(|STFT(x)|²))` (twice the
+/// usual real cepstrum `IFFT(ln|STFT(x)|)`), producing
 /// a 2D representation whose Y-axis is **quefrency** (the cepstral analogue
 /// of frequency, measured in samples or seconds) and whose X-axis is time.
 pub trait CepstrogramExecutor<T>
@@ -70,9 +74,11 @@ pub(crate) struct CepstrogramImpl<T> {
     fft_size: usize,
     /// Number of samples between successive frames (hop)
     hop_size: usize,
-    /// If true, normalize each frame by 1/fft_size on inverse
+    /// Analysis window (ifftshifted when `modulation` is set)
     window: Vec<T>,
     fft_scratch_length: usize,
+    /// Frames transformed per block.
+    block: usize,
     modulation: bool,
 }
 
@@ -81,17 +87,25 @@ impl<T: StftSample> CepstrogramImpl<T> {
         let cepstrum = T::make_cepstrum(options.len, options.normalize)?;
         let mut window = T::make_window(options.len, options.window);
         if options.modulation {
-            window = ifftshift(&window);
+            ifftshift_inplace(&mut window);
         }
         let fft_scratch_length = cepstrum.scratch_size();
+        let height = options.len / 2 + 1;
         Ok(CepstrogramImpl {
             quefrency: cepstrum,
             fft_size: options.len,
             hop_size: options.hop_size.max(1),
             window,
             fft_scratch_length,
+            block: block_frames(height * size_of::<T>()),
             modulation: options.modulation,
         })
+    }
+
+    /// Complex elements holding `block` frames of `height` reals.
+    #[inline]
+    fn block_scratch_len(&self) -> usize {
+        (self.block * (self.fft_size / 2 + 1)).div_ceil(2)
     }
 }
 
@@ -103,7 +117,7 @@ where
 {
     fn new_frame(&self, input_len: usize) -> Result<StftFrameMut<'_, T>, MagspecError> {
         let fft_size = self.fft_size / 2 + 1;
-        let width = (input_len - self.fft_size) / self.hop_size + 1;
+        let width = stft_frame_count(input_len, self.fft_size, self.hop_size);
         let output = try_vec![T::zero(); width * fft_size];
         Ok(StftFrameMut {
             data: BufferStoreMut::Owned(output),
@@ -126,108 +140,51 @@ where
         scratch: &mut [Complex<T>],
     ) -> Result<(), MagspecError> {
         let fft_size = self.fft_size;
-        let hop_size = self.hop_size;
-        let complex_length = fft_size / 2 + 1;
-        let fft_scratch_size = self.fft_scratch_length;
-        if scratch.len() < self.forward_scratch_size() {
-            return Err(MagspecError::InvalidScratchSize(
-                scratch.len(),
-                self.forward_scratch_size(),
-            ));
+        let height = fft_size / 2 + 1;
+        let required = self.forward_scratch_size();
+        if scratch.len() < required {
+            return Err(MagspecError::InvalidScratchSize(scratch.len(), required));
         }
-        let (cut_scratch, _) = scratch.split_at_mut(self.forward_scratch_size());
-        let (fft_scratch, rem_scratch0) = cut_scratch.split_at_mut(fft_scratch_size);
-        let (_, aligned_mut, _) = unsafe { rem_scratch0.align_to_mut::<T>() };
-        let real_working_scratch = &mut aligned_mut[..fft_size];
-        let mut input: std::borrow::Cow<'_, [T]> = std::borrow::Cow::Borrowed(r_input);
-        if input.len() < self.fft_size {
-            let mut new_input = try_vec![T::zero(); fft_size];
-            new_input[..r_input.len()].copy_from_slice(input.as_ref());
-            input = std::borrow::Cow::Owned(new_input);
-        }
-        let width = (input.len() - self.fft_size) / self.hop_size + 1;
-        if width != into.width {
-            return Err(MagspecError::InvalidFrame(
-                format_args!(
-                    "Invalid frame width, expected {} but it was {}",
-                    width, into.width
-                )
-                .to_string(),
-            ));
-        }
-        if complex_length != into.height {
-            return Err(MagspecError::InvalidFrame(
-                format_args!(
-                    "Invalid frame height, expected {} but it was {}",
-                    complex_length, into.height
-                )
-                .to_string(),
-            ));
-        }
-        if into.data.borrow().len() != width * complex_length {
-            return Err(MagspecError::InvalidFrame(
-                format_args!(
-                    "Invalid frame size, expected {} but it was {}",
-                    width * complex_length,
-                    into.data.borrow().len()
-                )
-                .to_string(),
-            ));
-        }
-        for frame in 0..width {
-            let start = frame * hop_size;
+        let (fft_scratch, rest) = scratch[..required].split_at_mut(self.fft_scratch_length);
+        let (block_c, real_c) = rest.split_at_mut(self.block_scratch_len());
+        let block_buf = &mut complex_as_real_mut(block_c)[..self.block * height];
+        let real_work = &mut complex_as_real_mut(real_c)[..fft_size];
 
-            if self.modulation {
-                let input = if start + fft_size <= input.len() {
-                    &input[start..start + fft_size]
-                } else {
-                    &input[start..]
-                };
-                real_working_scratch[..input.len()].copy_from_slice(input);
-                if input.len() != fft_size {
-                    real_working_scratch[input.len()..].fill(T::zero());
-                }
+        let input = pad_input(r_input, fft_size)?;
+        let width = stft_frame_count(input.len(), fft_size, self.hop_size);
+        check_frame_shape(into, width, height)?;
 
-                fftshift_inplace(real_working_scratch);
-
-                for (dst, &w) in real_working_scratch.iter_mut().zip(self.window.iter()) {
-                    *dst *= w;
-                }
-            } else {
-                let input = if start + fft_size <= input.len() {
-                    &input[start..start + fft_size]
-                } else {
-                    &input[start..]
-                };
-                for ((dst, &src), &w) in real_working_scratch
-                    .iter_mut()
-                    .zip(input.iter())
-                    .zip(self.window.iter())
-                {
-                    *dst = src * w;
-                }
-                if input.len() != fft_size {
-                    real_working_scratch[input.len()..].fill(T::zero());
-                }
+        for col0 in (0..width).step_by(self.block) {
+            let b = self.block.min(width - col0);
+            for (j, out) in block_buf.chunks_exact_mut(height).take(b).enumerate() {
+                let start = (col0 + j) * self.hop_size;
+                fill_windowed_frame(
+                    &input[start..start + fft_size],
+                    &self.window,
+                    real_work,
+                    self.modulation,
+                );
+                self.quefrency
+                    .execute_with_scratch(real_work, fft_scratch)
+                    .map_err(|x| MagspecError::FftError(x.to_string()))?;
+                out.copy_from_slice(&real_work[..height]);
             }
-
-            self.quefrency
-                .execute_with_scratch(real_working_scratch, fft_scratch)
-                .map_err(|x| MagspecError::FftError(x.to_string()))?;
-
-            let output = into.data.borrow_mut();
-            for (i, &input) in real_working_scratch[..complex_length].iter().enumerate() {
-                unsafe {
-                    *output.get_unchecked_mut(width * i + frame) = input;
-                }
-            }
+            write_block(
+                block_buf,
+                height,
+                b,
+                into.data.borrow_mut(),
+                width,
+                col0,
+                |v| v,
+            );
         }
         Ok(())
     }
+
     #[inline]
     fn forward_scratch_size(&self) -> usize {
-        let real_fft_scratch = self.fft_size.div_ceil(2);
-        real_fft_scratch + self.fft_scratch_length
+        self.fft_scratch_length + self.block_scratch_len() + self.fft_size.div_ceil(2)
     }
 
     fn output_height(&self) -> usize {
@@ -235,6 +192,6 @@ where
     }
 
     fn output_width(&self, input_length: usize) -> usize {
-        (input_length - self.fft_size) / self.hop_size + 1
+        stft_frame_count(input_length, self.fft_size, self.hop_size)
     }
 }

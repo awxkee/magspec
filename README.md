@@ -14,6 +14,7 @@ let stft_plan = Magspec::make_forward_f32(StftOptions {
     hop_size: 32,
     window: StftWindow::Blackman,
     normalize: true,
+    modulation: false,
 })
 .unwrap();
 let stft_result = stft_plan.execute(&signal)?;
