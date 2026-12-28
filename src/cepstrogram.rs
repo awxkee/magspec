@@ -29,7 +29,7 @@
 use crate::error::try_vec;
 use crate::stft::{
     block_frames, check_frame_shape, complex_as_real_mut, fill_windowed_frame, ifftshift_inplace,
-    pad_input, stft_frame_count, write_block,
+    stft_frame_count, write_block,
 };
 use crate::{BufferStoreMut, MagspecError, StftFrameMut, StftOptions, StftSample};
 use num_complex::Complex;
@@ -135,7 +135,7 @@ where
 
     fn execute_with_scratch(
         &self,
-        r_input: &[T],
+        input: &[T],
         into: &mut StftFrameMut<'_, T>,
         scratch: &mut [Complex<T>],
     ) -> Result<(), MagspecError> {
@@ -150,7 +150,6 @@ where
         let block_buf = &mut complex_as_real_mut(block_c)[..self.block * height];
         let real_work = &mut complex_as_real_mut(real_c)[..fft_size];
 
-        let input = pad_input(r_input, fft_size)?;
         let width = stft_frame_count(input.len(), fft_size, self.hop_size);
         check_frame_shape(into, width, height)?;
 
@@ -158,12 +157,7 @@ where
             let b = self.block.min(width - col0);
             for (j, out) in block_buf.chunks_exact_mut(height).take(b).enumerate() {
                 let start = (col0 + j) * self.hop_size;
-                fill_windowed_frame(
-                    &input[start..start + fft_size],
-                    &self.window,
-                    real_work,
-                    self.modulation,
-                );
+                fill_windowed_frame(&input[start..], &self.window, real_work, self.modulation);
                 self.quefrency
                     .execute_with_scratch(real_work, fft_scratch)
                     .map_err(|x| MagspecError::FftError(x.to_string()))?;

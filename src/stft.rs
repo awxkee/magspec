@@ -31,7 +31,6 @@ use crate::mla::fmla;
 use crate::{BufferStoreMut, MagspecError, StftExecutor, StftFrameMut, StftOptions, StftSample};
 use num_complex::Complex;
 use num_traits::{AsPrimitive, Zero};
-use std::borrow::Cow;
 use std::sync::Arc;
 use zaft::R2CFftExecutor;
 
@@ -40,11 +39,18 @@ use zaft::R2CFftExecutor;
 /// contiguous run instead of one scattered element per frame.
 const BLOCK_BYTES: usize = 256 * 1024;
 const MAX_BLOCK_FRAMES: usize = 16;
+const FRAME_GROUP: usize = 4;
 
 /// Number of frames to process per block when each frame occupies `frame_bytes`.
 #[inline]
 pub(crate) fn block_frames(frame_bytes: usize) -> usize {
-    (BLOCK_BYTES / frame_bytes.max(1)).clamp(1, MAX_BLOCK_FRAMES)
+    let frames = (BLOCK_BYTES / frame_bytes.max(1)).clamp(1, MAX_BLOCK_FRAMES);
+    // Avoid a scalar tail on every block when the byte budget allows it.
+    if frames < FRAME_GROUP {
+        frames
+    } else {
+        frames - frames % FRAME_GROUP
+    }
 }
 
 pub(crate) struct StftExecutorImplReal<T> {
@@ -86,19 +92,6 @@ pub(crate) fn complex_as_real_mut<T>(x: &mut [Complex<T>]) -> &mut [T] {
     unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut T, x.len() * 2) }
 }
 
-/// Zero-pads `input` to `fft_size` samples if it is shorter.
-pub(crate) fn pad_input<T: Copy + Zero>(
-    input: &[T],
-    fft_size: usize,
-) -> Result<Cow<'_, [T]>, MagspecError> {
-    if input.len() >= fft_size {
-        return Ok(Cow::Borrowed(input));
-    }
-    let mut padded = try_vec![T::zero(); fft_size];
-    padded[..input.len()].copy_from_slice(input);
-    Ok(Cow::Owned(padded))
-}
-
 /// Checks that `into` has the expected `width x height` shape.
 pub(crate) fn check_frame_shape<O>(
     into: &StftFrameMut<'_, O>,
@@ -130,8 +123,8 @@ where
     Ok(())
 }
 
-/// Multiplies `src` by `window` into `dst`. With `modulation` the frame is
-/// ifftshifted on the way (the window must already be ifftshifted).
+/// Windows the first frame of `src`, padding short inputs in the FFT workspace.
+/// With `modulation` the window must already be ifftshifted.
 #[inline]
 pub(crate) fn fill_windowed_frame<T: StftSample>(
     src: &[T],
@@ -140,9 +133,17 @@ pub(crate) fn fill_windowed_frame<T: StftSample>(
     modulation: bool,
 ) {
     let n = dst.len();
-    debug_assert_eq!(src.len(), n);
     debug_assert_eq!(window.len(), n);
-    if modulation {
+    if src.len() < n {
+        dst[..src.len()].copy_from_slice(src);
+        dst[src.len()..].fill(T::zero());
+        if modulation {
+            ifftshift_inplace(dst);
+        }
+        for (d, &w) in dst.iter_mut().zip(window) {
+            *d *= w;
+        }
+    } else if modulation {
         // ifftshift: dst[i] = src[(i + n/2) % n]
         let h = n / 2;
         let (d0, d1) = dst.split_at_mut(n - h);
@@ -172,10 +173,24 @@ pub(crate) fn write_block<S: Copy, O>(
     col0: usize,
     map: impl Fn(S) -> O,
 ) {
-    for i in 0..height {
-        let dst = &mut output[i * width + col0..][..b];
-        for (j, d) in dst.iter_mut().enumerate() {
-            *d = map(block[j * height + i]);
+    // With one frame the FFT output is already in the requested order.
+    if width == 1 {
+        for (dst, &value) in output.iter_mut().zip(block) {
+            *dst = map(value);
+        }
+        return;
+    }
+
+    // Gather the same bin from four frames at a time so LLVM can vectorize
+    // the magnitude calculation and store adjacent columns together.
+    let frames = block[..b * height].chunks_exact(FRAME_GROUP * height);
+    for (bin, row) in output.chunks_exact_mut(width).enumerate() {
+        let (groups, tail) = row[col0..][..b].as_chunks_mut::<FRAME_GROUP>();
+        for (dst, src) in groups.iter_mut().zip(frames.clone()) {
+            *dst = std::array::from_fn(|j| map(src[j * height + bin]));
+        }
+        for (j, dst) in tail.iter_mut().enumerate() {
+            *dst = map(frames.remainder()[j * height + bin]);
         }
     }
 }
@@ -209,7 +224,7 @@ impl<T: StftSample> StftExecutorImplReal<T> {
 
     fn execute_mapped<O: Copy>(
         &self,
-        r_input: &[T],
+        input: &[T],
         into: &mut StftFrameMut<'_, O>,
         scratch: &mut [Complex<T>],
         map: impl Fn(Complex<T>) -> O + Copy,
@@ -227,7 +242,6 @@ impl<T: StftSample> StftExecutorImplReal<T> {
         let (block_buf, real_scratch) = rest.split_at_mut(self.block * complex_length);
         let real_work = &mut complex_as_real_mut(real_scratch)[..fft_size];
 
-        let input = pad_input(r_input, fft_size)?;
         let width = stft_frame_count(input.len(), fft_size, self.hop_size);
         check_frame_shape(into, width, complex_length)?;
 
@@ -239,12 +253,7 @@ impl<T: StftSample> StftExecutorImplReal<T> {
                 .enumerate()
             {
                 let start = (col0 + j) * self.hop_size;
-                fill_windowed_frame(
-                    &input[start..start + fft_size],
-                    &self.window,
-                    real_work,
-                    self.modulation,
-                );
+                fill_windowed_frame(&input[start..], &self.window, real_work, self.modulation);
                 self.fft_r2c
                     .execute_with_scratch(real_work, out, fft_scratch)
                     .map_err(|x| MagspecError::FftError(x.to_string()))?;
