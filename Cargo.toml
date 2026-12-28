@@ -1,6 +1,6 @@
 [package]
 name = "magspec"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 description = "Short-time fourier transform"
 readme = "README.md"
@@ -15,11 +15,11 @@ exclude = ["*.jpg", "/assets", "*.png", "*.sh", "/assets/*"]
 rust-version = "1.90.0"
 
 [dependencies]
-zaft = "0.3.18"
+zaft = "0.3.23"
 num-traits = "0.2.19"
 pxwindow = "0.1.5"
 num-complex = "0.4.6"
-pxfm = "0.2.0"
+pxfm = "0.2.4"
 quefrency = "0.1.2"
 
 [[bench]]
